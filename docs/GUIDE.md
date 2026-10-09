@@ -191,6 +191,10 @@ DSH 设置面板新增「自动审批」分区（settings.section，样式与 DS
    - `MISSING_CREDENTIAL` / 鉴权失败：判定路由没有可用 API key
    - 两次超时：`judgeTimeoutMs` 偏小或路由过慢
 4. 判据：审计里**只有 `FAILED` 没有 `ALLOW ... (flash-safe)`** → 判定器从未成功过，查第 1 条的原文
+5. **审计里连一条记录都没有** → 插件根本没介入（不是判错，是没跑）：
+   - DSH 本体升级改过宿主 API 时，旧版插件会在门控处抛异常并静默退出（v0.5.5 起兼容两代签名，并把失败写进审计）
+   - 查 `dsh-web.log`（服务器 stdout）里 `[dsh-approval-gate] permissionPresets.current failed ...`；v0.5.5+ 同时在审计里写 `SKIP 权限预设解析失败（DSH API 可能已变更）: <原始错误>`
+   - 也确认该会话的权限预设确实是「自动审批」——插件按预设门控，其他预设它不介入
 
 固定判定模型（热更新，无需重启）：
 

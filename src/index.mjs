@@ -779,6 +779,30 @@ function parseReason(reason) {
   return { mode: '', justification: String(reason || '') }
 }
 
+/**
+ * 读取会话事件（跨 DSH 版本）：新版 Session 只暴露 snapshotEvents()/ownEvents()，
+ * 旧版有 events 数组属性。取不到就返回空数组——不因 API 漂移把审批流程抛断。
+ * @param {object} session - DSH 会话对象
+ * @returns {Array} 会话事件列表
+ */
+function sessionEventsOf(session) {
+  try {
+    if (session && typeof session.snapshotEvents === 'function') return session.snapshotEvents()
+  } catch { /* 落到旧版属性 */ }
+  return Array.isArray(session && session.events) ? session.events : []
+}
+
+/**
+ * 读取会话工作目录（跨 DSH 版本）：新版在 session.header.cwd，旧版在 session.cwd。
+ * @param {object} session - DSH 会话对象
+ * @returns {string} 绝对路径，未知时为空串
+ */
+function sessionCwdOf(session) {
+  if (session && typeof session.cwd === 'string' && session.cwd) return session.cwd
+  const cwd = session && session.header ? session.header.cwd : undefined
+  return typeof cwd === 'string' ? cwd : ''
+}
+
 // 规则匹配：tool / mode / category / contains 均满足（缺省表示任意）。
 // contains 的匹配文本 = 操作理由 + 「本次调用的真实文件路径」（callId 回溯工具参数得到）。
 // 只匹配理由文本是不够的：像 contains:"d:\workspace\" 这样的路径规则，会因模型没把路径
@@ -851,6 +875,31 @@ export default {
     const permissionPresets = ctx.permissionPresets
     const agentDefaultModel = ctx.get('agentDefaultModel')
     const PRESET_NAME = 'auto-approve'
+
+    /**
+     * 解析会话当前权限预设，兼容两代 DSH 签名：
+     *   新版 `current(session)` —— 读 session 的 permissions 投影（DSH 升级后）；
+     *   旧版 `current(session.events)` —— 读事件流里的 permission/preset。
+     * 两者都失败时返回 undefined，调用方按「不介入」处理（转人工兜底）。
+     */
+    let lastPresetError = null
+    const resolvePreset = (session) => {
+      if (!permissionPresets || typeof permissionPresets.current !== 'function') return undefined
+      try { return permissionPresets.current(session) } catch (error) { lastPresetError = error }
+      try { return permissionPresets.current(sessionEventsOf(session)) } catch (error) { lastPresetError = error }
+      return undefined
+    }
+
+    // 预设解析失败（多半是 DSH 升级改了 API）时留痕：console + 审计（5 分钟限流），
+    // 避免再次出现「插件静默退出、界面上完全看不出」的排查黑洞
+    let lastPresetFailureAt = 0
+    const reportPresetFailure = () => {
+      console.error(`[${NAME}] 无法解析会话权限预设，本次不介入（转人工兜底）`, lastPresetError)
+      const now = Date.now()
+      if (now - lastPresetFailureAt < 5 * 60 * 1000) return
+      lastPresetFailureAt = now
+      audit(`SKIP    权限预设解析失败（DSH API 可能已变更）: ${describeError(lastPresetError)}`)
+    }
 
     // ---- 自动放行事件 API（client 审查界面轮询；按会话过滤 + since 增量） ----
     let offEventsRoute = null
@@ -1386,11 +1435,11 @@ export default {
         reloadConfig()
         const session = req.agent && req.agent.session
         if (!session) return next()
-        let preset
-        try {
-          preset = permissionPresets.current(session.events)
-        } catch (error) {
-          console.error(`[${NAME}] permissionPresets.current failed`, error)
+        const preset = resolvePreset(session)
+        if (preset === undefined) {
+          // DSH 本体升级后若签名不匹配，插件会整体静默退出（只在 console 留一行），
+          // 表现为「自动审批突然什么都没做」。写进审计让这类失效可见（5 分钟限流一次）。
+          reportPresetFailure()
           return next()
         }
         if (preset !== PRESET_NAME) return next()
@@ -1400,11 +1449,11 @@ export default {
         const reason = String(req.reason || '')
         const { mode, justification } = parseReason(reason)
         const sessionId = typeof session.id === 'string' ? session.id : ''
-        // 会话工作目录：相对路径快照解析的基准（DSH SessionHeader.cwd）
-        const sessionCwd = (typeof session.cwd === 'string' && session.cwd) ? session.cwd : ''
+        // 会话工作目录：相对路径快照解析的基准（新版在 session.header.cwd，旧版在 session.cwd）
+        const sessionCwd = sessionCwdOf(session)
         // B 层：callId 回溯 tool/call 事件取结构化真实路径（edit/write 的 file_path / bash 的 command）
         // C 层兜底：未命中时 recordApprovalEvent 内部回退 extractFiles(justification)
-        const toolFiles = resolveToolCallFiles(req.callId, session.events)
+        const toolFiles = resolveToolCallFiles(req.callId, sessionEventsOf(session))
         const filesOpt = toolFiles ? { files: toolFiles, baseDir: sessionCwd } : { baseDir: sessionCwd }
 
         // 转人工统一处理：记录 pending → 交下游（web answerer）→ 记录终态事件（关闭提示条）
