@@ -36,6 +36,7 @@
  *   $DSH_HOME/auto-approve/audit.log       审计（追加式）
  */
 import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync, readdirSync, statSync, rmSync } from 'node:fs'
+import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -706,6 +707,97 @@ function describeError(error) {
   return text.slice(0, 200)
 }
 
+/**
+ * 组装 Windows 通知正文（纯函数，便于测试）。
+ * 理由可能多行且很长，通知里压成单行并截断，保证一眼能看出是什么操作。
+ * @param {string} toolName - 工具名
+ * @param {string} justification - 操作理由
+ * @param {string} [title] - 可选标题
+ * @returns {{title: string, text: string}} 通知标题与正文
+ */
+export function buildNotifyText(toolName, justification, title) {
+  const oneLine = String(justification || '(无说明)').replace(/\s+/g, ' ').trim()
+  const clipped = oneLine.length > 140 ? oneLine.slice(0, 140) + '…' : oneLine
+  return { title: title || 'DSH 需要你授权', text: `[${String(toolName || 'tool')}] ${clipped}` }
+}
+
+// Windows 通知脚本：优先 WinRT Toast（Win10/11 原生通知），失败退回托盘气泡。
+// 标题/正文经环境变量传入并在脚本内做 XML 转义，绝不把理由文本拼进脚本体，避免注入。
+const WINDOWS_NOTIFY_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  '$title = $env:DSH_NOTIFY_TITLE; $text = $env:DSH_NOTIFY_TEXT',
+  'try {',
+  '  [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null',
+  '  [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null',
+  '  $esc = { param($s) if ($null -eq $s) { "" } else { $s -replace "&","&amp;" -replace "<","&lt;" -replace ">","&gt;" } }',
+  '  $xml = New-Object Windows.Data.Xml.Dom.XmlDocument',
+  '  $xml.LoadXml("<toast><visual><binding template=""ToastGeneric""><text>$(& $esc $title)</text><text>$(& $esc $text)</text></binding></visual></toast>")',
+  '  $toast = New-Object Windows.UI.Notifications.ToastNotification($xml)',
+  '  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("Microsoft.Windows.PowerShell").Show($toast)',
+  '  exit 0',
+  '} catch { }',
+  'try {',
+  '  Add-Type -AssemblyName System.Windows.Forms',
+  '  Add-Type -AssemblyName System.Drawing',
+  '  $n = New-Object System.Windows.Forms.NotifyIcon',
+  '  $n.Icon = [System.Drawing.SystemIcons]::Warning',
+  '  $n.Visible = $true',
+  '  $n.ShowBalloonTip(10000, $title, $text, [System.Windows.Forms.ToolTipIcon]::Warning)',
+  '  $deadline = (Get-Date).AddSeconds(9)',
+  '  while ((Get-Date) -lt $deadline) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 200 }',
+  '  $n.Dispose()',
+  '  exit 0',
+  '} catch { }',
+  'exit 1'
+].join('\n')
+
+let lastNotifyAt = 0
+let lastNotifyKey = ''
+
+/**
+ * 需要人工授权时弹 Windows 级通知（Toast 优先、托盘气泡兜底）。
+ * 非阻塞：detached 子进程 + unref，任何失败只影响通知本身，绝不影响审批流程。
+ * 节流：同一条通知 10 秒内不重复、任意两条相隔不足 2 秒不叠加，避免连续审批刷屏。
+ * @param {string} toolName - 工具名
+ * @param {string} justification - 操作理由
+ */
+function notifyHuman(toolName, justification) {
+  const cfg = config.notify || {}
+  if (cfg.enabled === false) return
+  if (process.env.DSH_APPROVAL_GATE_NO_NOTIFY === '1') return
+  const customCmd = process.env.DSH_APPROVAL_GATE_NOTIFY_CMD
+  if (!customCmd && process.platform !== 'win32') return
+  const { title, text } = buildNotifyText(toolName, justification, cfg.title)
+  const now = Date.now()
+  const key = title + '\n' + text
+  if (key === lastNotifyKey && now - lastNotifyAt < 10000) return
+  if (now - lastNotifyAt < 2000) return
+  lastNotifyKey = key
+  lastNotifyAt = now
+  try {
+    let exe
+    let argv
+    if (customCmd) {
+      // 自定义/测试通道：.js/.mjs/.cjs 用 node 跑，其余直接执行
+      const isScript = /\.(mjs|cjs|js)$/i.test(customCmd)
+      exe = isScript ? process.execPath : customCmd
+      argv = isScript ? [customCmd] : []
+    } else {
+      exe = 'powershell.exe'
+      argv = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', WINDOWS_NOTIFY_SCRIPT]
+    }
+    const child = spawn(exe, argv, {
+      env: { ...process.env, DSH_NOTIFY_TITLE: title, DSH_NOTIFY_TEXT: text, DSH_NOTIFY_TOOL: String(toolName || '') },
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true
+    })
+    child.unref()
+  } catch (error) {
+    console.error(`[${NAME}] 发送 Windows 通知失败`, error)
+  }
+}
+
 // 首次加载时初始化配置文件；旧版（v1）自动补齐 v3 字段
 function normalizeConfig(raw) {
   const cfg = raw && typeof raw === 'object' ? raw : {}
@@ -715,6 +807,9 @@ function normalizeConfig(raw) {
   cfg.hardCategories = cfg.hardCategories || DEFAULT_HARD_CATEGORIES
   cfg.riskyThreshold = cfg.riskyThreshold || 3
   cfg.judgeTimeoutMs = cfg.judgeTimeoutMs || 20000
+  cfg.judgeModel = cfg.judgeModel || undefined
+  // 需要人工授权时的 Windows 通知（v0.5.6+）：enabled=false 关闭；title 可自定义
+  cfg.notify = cfg.notify || { enabled: true }
   cfg.learning = cfg.learning || { enabled: true }
   return cfg
 }
@@ -1461,6 +1556,7 @@ export default {
         const forwardToHuman = async (sid, tName, tMode, rsn, jst, cat, why, extra) => {
           const diagnostics = extra || {}
           recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-pending', Object.assign({ kind: 'manual-pending', category: cat || '', path: why }, filesOpt, diagnostics))
+          notifyHuman(tName, jst)
           const out = await next()
           if (out === 'allowed-once') {
             recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-approved', Object.assign({ kind: 'manual-approved', category: cat || '', path: why }, filesOpt, diagnostics))
@@ -1595,6 +1691,7 @@ export default {
           // 指纹未命中（且无样本可验证 / 判不同类）：转人工确认
           audit(`RISKY   ${toolName} mode=${mode || 'none'} category=${cat} confirm=${confirmed + 1}/${threshold}（操作未确认过）→ 人工 outcome=? | ${reason.slice(0, 120)}`)
           recordApprovalEvent(sessionId, toolName, mode, reason, justification, 'manual-pending', Object.assign({ kind: 'manual-pending', category: cat, path: 'neutral-confirm' }, filesOpt))
+          notifyHuman(toolName, justification)
           const outcome = await next()
           audit(`OUTCOME ${key} outcome=${outcome} | ${reason.slice(0, 80)}`)
           if (outcome === 'allowed-once' && learning.enabled) {
