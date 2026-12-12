@@ -793,7 +793,9 @@ function notifyHuman(toolName, justification) {
         DSH_NOTIFY_TOOL: String(toolName || ''),
         DSH_NOTIFY_MODE: mode
       },
-      detached: true,
+      // 注意：不要加 detached:true —— 实测 Windows 上 detached+stdio:ignore 会让
+      // powershell 子进程 0.15 秒就退出（气泡来不及显示）。Windows 下子进程本来
+      // 就不随父进程退出，unref()+ignore 已足够，无需 detached。
       stdio: 'ignore',
       windowsHide: true
     })

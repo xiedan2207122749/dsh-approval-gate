@@ -109,6 +109,7 @@ dsh plugin --profile web add "github:moon09300731/dsh-approval-gate#main"
   - `mode`: `balloon`（默认，托盘气泡，9 秒后自动消失）/ `msg`（`msg.exe` 弹窗，必须点确定，专注助手也挡不住）
   - ⚠️ **不要用 WinRT Toast**：未注册 AppUserModelID 的进程调用 `Show()` 不报错、但系统直接丢弃（实测通知历史 0 条），v0.5.6 曾把它当首选导致「静默不弹」
   - 内容=工具名+操作理由（压成单行、截断 140 字）；节流：同一条 10s 去重、任意两条间隔 ≥2s；通知失败只影响提醒本身，不影响审批流程
+  - ⚠️ **spawn 选项坑（v0.5.8）**：Node 的 `child_process.spawn` 对 powershell 通知进程**不能加 `detached: true`** —— 实测 Windows 上 `detached + stdio:'ignore'` 会让子进程 0.15 秒就退出（气泡来不及显示），去掉 `detached` 后正常存活约 9 秒。Windows 下子进程本来就不随父进程退出，`unref()` 已足够
 
 ## 使用
 
