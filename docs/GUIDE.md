@@ -93,7 +93,7 @@ dsh plugin --profile web add "github:moon09300731/dsh-approval-gate#main"
   "riskyThreshold": 3,
   "judgeTimeoutMs": 20000,
   "judgeModel": { "provider": "deepseek-official", "model": "deepseek-v4-flash" },
-  "notify": { "enabled": true, "title": "DSH 需要你授权" },
+  "notify": { "enabled": true, "mode": "balloon", "title": "DSH 需要你授权" },
   "learning": { "enabled": true }
 }
 ```
@@ -105,7 +105,10 @@ dsh plugin --profile web add "github:moon09300731/dsh-approval-gate#main"
 - `riskyThreshold`：中立类别的人工确认阈值（默认 3）——同一「工具+模式+类别」被人工确认 N-1 次后，第 N 次起自动放行并沉淀规则
 - `judgeTimeoutMs`：单次 flash 判断超时（默认 20000ms，超时自动重试 1 次，仍超时转人工）
 - `judgeModel`：**判定模型**（v0.5.3+，可选）。缺省时判定器跟随「当前默认模型」；填 `{provider, model}` 则固定用该路由判定。**推荐固定**：判定器是安全组件，不应随日常切换模型而漂移——默认模型一旦切到不支持 reasoning effort `off` 的路由（如 GLM-5.3），判定器会整体不可用（详见下节排查）
-- `notify`：**转人工时的 Windows 通知**（v0.5.6+）。`{ "enabled": true, "title": "DSH 需要你授权" }`；`enabled: false` 关闭。先走 WinRT Toast（Win10/11 原生通知），失败退回托盘气泡；通知内容=工具名+操作理由（压成单行、截断 140 字），连续审批有节流（同一条 10s 去重、任意两条间隔 ≥2s），不会刷屏。通知发送失败只影响提醒本身，不影响审批流程
+- `notify`：**转人工时的 Windows 通知**（v0.5.6+，`mode` 见 v0.5.7）。`{ "enabled": true, "mode": "balloon", "title": "DSH 需要你授权" }`；`enabled: false` 关闭。
+  - `mode`: `balloon`（默认，托盘气泡，9 秒后自动消失）/ `msg`（`msg.exe` 弹窗，必须点确定，专注助手也挡不住）
+  - ⚠️ **不要用 WinRT Toast**：未注册 AppUserModelID 的进程调用 `Show()` 不报错、但系统直接丢弃（实测通知历史 0 条），v0.5.6 曾把它当首选导致「静默不弹」
+  - 内容=工具名+操作理由（压成单行、截断 140 字）；节流：同一条 10s 去重、任意两条间隔 ≥2s；通知失败只影响提醒本身，不影响审批流程
 
 ## 使用
 

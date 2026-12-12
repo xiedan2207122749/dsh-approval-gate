@@ -721,34 +721,31 @@ export function buildNotifyText(toolName, justification, title) {
   return { title: title || 'DSH 需要你授权', text: `[${String(toolName || 'tool')}] ${clipped}` }
 }
 
-// Windows 通知脚本：优先 WinRT Toast（Win10/11 原生通知），失败退回托盘气泡。
-// 标题/正文经环境变量传入并在脚本内做 XML 转义，绝不把理由文本拼进脚本体，避免注入。
+// Windows 通知脚本：托盘气泡（默认）或 msg.exe 弹窗，均不依赖 AUMID 注册。
+// 注意：WinRT Toast 对未注册 AppUserModelID 的进程是「Show() 不报错、系统直接丢弃」，
+// 实测通知历史里 0 条——所以不能拿它当主力（v0.5.6 曾把它当首选，导致静默不弹）。
+// 标题/正文经环境变量传入，绝不把理由文本拼进脚本体，避免注入。
 const WINDOWS_NOTIFY_SCRIPT = [
-  "$ErrorActionPreference = 'Stop'",
-  '$title = $env:DSH_NOTIFY_TITLE; $text = $env:DSH_NOTIFY_TEXT',
-  'try {',
-  '  [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null',
-  '  [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime] | Out-Null',
-  '  $esc = { param($s) if ($null -eq $s) { "" } else { $s -replace "&","&amp;" -replace "<","&lt;" -replace ">","&gt;" } }',
-  '  $xml = New-Object Windows.Data.Xml.Dom.XmlDocument',
-  '  $xml.LoadXml("<toast><visual><binding template=""ToastGeneric""><text>$(& $esc $title)</text><text>$(& $esc $text)</text></binding></visual></toast>")',
-  '  $toast = New-Object Windows.UI.Notifications.ToastNotification($xml)',
-  '  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("Microsoft.Windows.PowerShell").Show($toast)',
-  '  exit 0',
-  '} catch { }',
-  'try {',
-  '  Add-Type -AssemblyName System.Windows.Forms',
-  '  Add-Type -AssemblyName System.Drawing',
-  '  $n = New-Object System.Windows.Forms.NotifyIcon',
-  '  $n.Icon = [System.Drawing.SystemIcons]::Warning',
-  '  $n.Visible = $true',
-  '  $n.ShowBalloonTip(10000, $title, $text, [System.Windows.Forms.ToolTipIcon]::Warning)',
-  '  $deadline = (Get-Date).AddSeconds(9)',
-  '  while ((Get-Date) -lt $deadline) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 200 }',
-  '  $n.Dispose()',
-  '  exit 0',
-  '} catch { }',
-  'exit 1'
+  '$title = $env:DSH_NOTIFY_TITLE; $text = $env:DSH_NOTIFY_TEXT; $mode = $env:DSH_NOTIFY_MODE',
+  '$done = $false',
+  'if ($mode -ne "msg") {',
+  '  try {',
+  '    Add-Type -AssemblyName System.Windows.Forms',
+  '    Add-Type -AssemblyName System.Drawing',
+  '    $n = New-Object System.Windows.Forms.NotifyIcon',
+  '    $n.Icon = [System.Drawing.SystemIcons]::Warning',
+  '    $n.Visible = $true',
+  '    $n.ShowBalloonTip(10000, $title, $text, [System.Windows.Forms.ToolTipIcon]::Warning)',
+  '    $deadline = (Get-Date).AddSeconds(9)',
+  '    while ((Get-Date) -lt $deadline) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 200 }',
+  '    $n.Dispose()',
+  '    $done = $true',
+  '  } catch { }',
+  '}',
+  'if (-not $done) {',
+  '  try { & msg.exe $env:USERNAME $text | Out-Null; if ($LASTEXITCODE -eq 0) { $done = $true } } catch { }',
+  '}',
+  'if ($done) { exit 0 } else { exit 1 }'
 ].join('\n')
 
 let lastNotifyAt = 0
@@ -768,6 +765,8 @@ function notifyHuman(toolName, justification) {
   const customCmd = process.env.DSH_APPROVAL_GATE_NOTIFY_CMD
   if (!customCmd && process.platform !== 'win32') return
   const { title, text } = buildNotifyText(toolName, justification, cfg.title)
+  // 通道：balloon（托盘气泡，默认）| msg（msg.exe 弹窗，需点确定，专注助手也挡不住）
+  const mode = cfg.mode === 'msg' ? 'msg' : 'balloon'
   const now = Date.now()
   const key = title + '\n' + text
   if (key === lastNotifyKey && now - lastNotifyAt < 10000) return
@@ -787,7 +786,13 @@ function notifyHuman(toolName, justification) {
       argv = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-Command', WINDOWS_NOTIFY_SCRIPT]
     }
     const child = spawn(exe, argv, {
-      env: { ...process.env, DSH_NOTIFY_TITLE: title, DSH_NOTIFY_TEXT: text, DSH_NOTIFY_TOOL: String(toolName || '') },
+      env: {
+        ...process.env,
+        DSH_NOTIFY_TITLE: title,
+        DSH_NOTIFY_TEXT: text,
+        DSH_NOTIFY_TOOL: String(toolName || ''),
+        DSH_NOTIFY_MODE: mode
+      },
       detached: true,
       stdio: 'ignore',
       windowsHide: true
